@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.mouse-zoom" path="/org/gnome/shell/extensions/mouse-zoom/">
+    <key name="zoom-in" type="as">
+      <default><![CDATA[['<Super>equal', '<Super>KP_Add']]]></default>
+      <summary>Shortcut to zoom in</summary>
+    </key>
+    <key name="zoom-out" type="as">
+      <default><![CDATA[['<Super>minus', '<Super>KP_Subtract']]]></default>
+      <summary>Shortcut to zoom out</summary>
+    </key>
+    <key name="zoom-reset" type="as">
+      <default><![CDATA[['<Super>0', '<Super>KP_0']]]></default>
+      <summary>Shortcut to reset zoom to 1x</summary>
+    </key>
+    <key name="zoom-step" type="d">
+      <range min="1.05" max="4.0"/>
+      <default>1.25</default>
+      <summary>Multiplier applied per zoom in/out step</summary>
+    </key>
+    <key name="max-zoom" type="d">
+      <range min="1.5" max="32.0"/>
+      <default>10.0</default>
+      <summary>Maximum zoom level</summary>
+    </key>
+    <key name="pixelated" type="b">
+      <default>false</default>
+      <summary>Use nearest-neighbour scaling (sharp pixels) instead of smooth</summary>
+    </key>
+    <key name="show-indicator" type="b">
+      <default>true</default>
+      <summary>Show the zoom indicator in the top bar</summary>
+    </key>
+  </schema>
+</schemalist>
