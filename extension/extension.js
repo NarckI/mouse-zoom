@@ -23,6 +23,55 @@ const TICK_MS = 16;          // ~60 fps pointer polling while zoomed
 const EASE = 0.25;           // fraction of remaining zoom distance per tick
 const SNAP = 0.002;          // treat zoom as settled below this difference
 
+// D-Bus interface used by zoom-share.py (the window mirror) to follow the zoom level.
+const DBUS_PATH = '/local/MouseZoom';
+const DBUS_IFACE = `<node>
+  <interface name="local.MouseZoom">
+    <method name="GetZoom"><arg type="d" direction="out" name="zoom"/></method>
+    <signal name="ZoomChanged"><arg type="d" name="zoom"/></signal>
+  </interface>
+</node>`;
+
+// Draws the cursor sprite texture (copied from GNOME's ui/magnifier.js, which
+// doesn't export it). Its preferred size is the sprite's logical size.
+const MouseSpriteContent = GObject.registerClass({
+    Implements: [Clutter.Content],
+}, class MouseSpriteContent extends GObject.Object {
+    _init() {
+        super._init();
+        this._texture = null;
+        this._scale = 1;
+    }
+
+    vfunc_get_preferred_size() {
+        if (!this._texture)
+            return [false, 0, 0];
+        return [true, this._texture.get_width() / this._scale, this._texture.get_height() / this._scale];
+    }
+
+    vfunc_paint_content(actor, node, _paintContext) {
+        if (!this._texture)
+            return;
+        const [minFilter, magFilter] = actor.get_content_scaling_filters();
+        const textureNode = new Clutter.TextureNode(this._texture, null, minFilter, magFilter);
+        node.add_child(textureNode);
+        textureNode.add_rectangle(actor.get_content_box());
+    }
+
+    set texture(tex) {
+        if (this._texture === tex)
+            return;
+        this._texture = tex;
+        // HiDPI cursor themes ship 2x sprites; guess the factor like magnifier.js does.
+        if (tex) {
+            const avg = (tex.get_width() + tex.get_height()) / 2;
+            this._scale = Math.max(1, Math.floor(avg / Meta.prefs_get_cursor_size() + 0.1));
+        }
+        this.invalidate();
+        this.invalidate_size();
+    }
+});
+
 class Zoomer {
     constructor(settings) {
         this._settings = settings;
@@ -35,7 +84,10 @@ class Zoomer {
         this._unredirectDisabled = false;
         this._lastPointer = [NaN, NaN];
         this._lastZoom = NaN;
-        this.onChanged = null;
+        this.onChanged = null;       // target level changed (indicator)
+        this.onCurrentChanged = null; // animated level changed (D-Bus)
+        this._cursorTracker = global.backend.get_cursor_tracker();
+        this._cursorHidden = false;
 
         this._monitorsId = Main.layoutManager.connect('monitors-changed', () => {
             this._monitor = null;
@@ -44,6 +96,10 @@ class Zoomer {
 
     get level() {
         return this._target;
+    }
+
+    get current() {
+        return this._current;
     }
 
     zoomIn() {
@@ -85,6 +141,8 @@ class Zoomer {
         if (this._settings.get_boolean('pixelated'))
             this._clone.set_scaling_filters(Clutter.ScalingFilter.NEAREST, Clutter.ScalingFilter.NEAREST);
         this._view.add_child(this._clone);
+        if (this._settings.get_boolean('magnify-cursor'))
+            this._createCursor();
         global.stage.add_child(this._view);
         this._monitor = null;
 
@@ -96,7 +154,46 @@ class Zoomer {
         }
     }
 
+    // Magnified cursor: the real cursor is hidden and its sprite is drawn in the
+    // view at the pointer, scaled by the zoom level (like GNOME's magnifier).
+    _createCursor() {
+        this._cursorHolder = new Clutter.Actor();
+        this._cursorSprite = new Clutter.Actor({request_mode: Clutter.RequestMode.CONTENT_SIZE});
+        this._cursorSprite.content = new MouseSpriteContent();
+        this._cursorHolder.add_child(this._cursorSprite);
+        this._view.add_child(this._cursorHolder);
+        this._updateCursorSprite();
+        this._cursorTracker.connectObject('cursor-changed', () => this._updateCursorSprite(), this);
+
+        this._cursorTracker.set_pointer_visible(false);
+        this._cursorTracker.connectObject('visibility-changed', () => {
+            if (this._cursorHidden && this._cursorTracker.get_pointer_visible())
+                this._cursorTracker.set_pointer_visible(false);
+        }, this);
+        this._cursorHidden = true;
+    }
+
+    _updateCursorSprite() {
+        const sprite = this._cursorTracker.get_sprite();
+        this._cursorSprite.content.texture = sprite;
+        this._cursorSprite.visible = !!sprite;
+        const [xHot, yHot] = this._cursorTracker.get_hot();
+        const scale = this._cursorSprite.content._scale;
+        this._cursorSprite.set_position(-xHot / scale, -yHot / scale);
+    }
+
+    _destroyCursor() {
+        this._cursorTracker.disconnectObject(this);
+        if (this._cursorHidden) {
+            this._cursorHidden = false;
+            this._cursorTracker.set_pointer_visible(true);
+        }
+        this._cursorHolder = null;
+        this._cursorSprite = null;
+    }
+
     _destroyView() {
+        this._destroyCursor();
         if (this._view) {
             this._view.destroy();
             this._view = null;
@@ -132,6 +229,7 @@ class Zoomer {
         if (this._current <= 1.0 + SNAP && this._target <= 1.0) {
             this._current = 1.0;
             this._destroyView();
+            this.onCurrentChanged?.(1.0);
             this._tickId = 0;
             return GLib.SOURCE_REMOVE;
         }
@@ -141,6 +239,8 @@ class Zoomer {
         if (z === this._lastZoom && x === this._lastPointer[0] && y === this._lastPointer[1])
             return GLib.SOURCE_CONTINUE;
         this._lastPointer = [x, y];
+        if (z !== this._lastZoom)
+            this.onCurrentChanged?.(z);
         this._lastZoom = z;
 
         const mon = this._monitorAt(x, y);
@@ -156,6 +256,13 @@ class Zoomer {
         this._clone.set_position(
             Math.round(x - mon.x - x * z),
             Math.round(y - mon.y - y * z));
+
+        if (this._cursorHolder) {
+            // The sprite's hot spot sits at the holder's origin, so scaling
+            // the holder keeps the hot spot exactly on the pointer.
+            this._cursorHolder.set_position(x - mon.x, y - mon.y);
+            this._cursorHolder.set_scale(z, z);
+        }
 
         return GLib.SOURCE_CONTINUE;
     }
@@ -189,6 +296,8 @@ class ZoomIndicator extends PanelMenu.Button {
         this.menu.addAction('Zoom in   (Super + =)', () => zoomer.zoomIn());
         this.menu.addAction('Zoom out  (Super + -)', () => zoomer.zoomOut());
         this.menu.addAction('Reset     (Super + 0 / Space)', () => zoomer.reset());
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this.menu.addAction('Share a window with zoom…', () => this.onShareWindow?.());
 
         this.update(zoomer.level);
     }
@@ -217,6 +326,23 @@ export default class MouseZoomExtension extends Extension {
         this._syncIndicator();
         this._indicatorId = this._settings.connect('changed::show-indicator', () => this._syncIndicator());
         this._zoomer.onChanged = z => this._indicator?.update(z);
+
+        this._dbus = Gio.DBusExportedObject.wrapJSObject(DBUS_IFACE, {
+            GetZoom: () => this._zoomer.current,
+        });
+        this._dbus.export(Gio.DBus.session, DBUS_PATH);
+        this._zoomer.onCurrentChanged = z =>
+            this._dbus.emit_signal('ZoomChanged', new GLib.Variant('(d)', [z]));
+    }
+
+    // Opens zoom-share.py: a window that mirrors one app window with the zoom
+    // applied, so it can be shared as a single window in Meet/Zoom/OBS.
+    _launchShare() {
+        try {
+            Gio.Subprocess.new(['python3', `${this.path}/zoom-share.py`], Gio.SubprocessFlags.NONE);
+        } catch (e) {
+            Main.notifyError('Mouse Zoom', `Cannot start zoom share: ${e.message}`);
+        }
     }
 
     // Super+scroll. On X11, scroll over app windows never reaches the shell,
@@ -295,6 +421,7 @@ export default class MouseZoomExtension extends Extension {
         const want = this._settings.get_boolean('show-indicator');
         if (want && !this._indicator) {
             this._indicator = new ZoomIndicator(this._zoomer);
+            this._indicator.onShareWindow = () => this._launchShare();
             Main.panel.addToStatusArea(this.uuid, this._indicator);
         } else if (!want && this._indicator) {
             this._indicator.destroy();
@@ -303,6 +430,8 @@ export default class MouseZoomExtension extends Extension {
     }
 
     disable() {
+        this._dbus.unexport();
+        this._dbus = null;
         Main.wm.removeKeybinding('zoom-in');
         Main.wm.removeKeybinding('zoom-out');
         Main.wm.removeKeybinding('zoom-reset');
