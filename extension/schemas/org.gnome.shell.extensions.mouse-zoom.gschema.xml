@@ -32,8 +32,8 @@
       <summary>Use nearest-neighbour scaling (sharp pixels) instead of smooth</summary>
     </key>
     <key name="magnify-cursor" type="b">
-      <default>true</default>
-      <summary>Draw the cursor enlarged by the zoom level while zoomed</summary>
+      <default>false</default>
+      <summary>Draw the cursor enlarged by the zoom level while zoomed (off by default)</summary>
     </key>
     <key name="show-indicator" type="b">
       <default>true</default>

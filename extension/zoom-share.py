@@ -5,7 +5,7 @@ Screen-sharing apps (Meet, Zoom, OBS) capture a single window from the app's
 own pixels, so the compositor's zoom never shows up there. This program copies
 a chosen window's pixels (X11, works even when it is covered), zooms them
 around the pointer by the same level as the Mouse Zoom extension (read over
-D-Bus) and draws an enlarged cursor. Share *this* window instead of the app.
+D-Bus) and draws the cursor (enlarged only if magnify-cursor is on). Share *this* window instead of the app.
 
 Right-click the mirror to pick another window. X11 only. Needs python3-gi
 (GTK 3), python3-cairo and python3-numpy.
@@ -29,6 +29,19 @@ FPS = 30
 DBUS_PATH = "/local/MouseZoom"
 DBUS_IFACE = "local.MouseZoom"
 TITLE_PREFIX = "Zoom share"
+SCHEMA = "org.gnome.shell.extensions.mouse-zoom"
+
+
+def load_settings():
+    """The extension's GSettings (from its schemas/ folder), or None."""
+    try:
+        src = Gio.SettingsSchemaSource.new_from_directory(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "schemas"),
+            Gio.SettingsSchemaSource.get_default(), False)
+        schema = src.lookup(SCHEMA, False)
+        return Gio.Settings.new_full(schema, None, None) if schema else None
+    except GLib.Error:
+        return None
 
 # ---------------------------------------------------------------- Xlib (ctypes)
 
@@ -304,6 +317,7 @@ class Mirror(Gtk.Window):
     def __init__(self, x11, zoom, xid, title):
         super().__init__()
         self.x11, self.zoom = x11, zoom
+        self.settings = load_settings()
         self.surface = None
         self.cursor_cache = (None, None, 0, 0)  # serial, surface, xhot, yhot
         self.state = None  # (frame w, frame h, pointer x, pointer y, inside)
@@ -400,7 +414,11 @@ class Mirror(Gtk.Window):
         if inside:
             surf, xh, yh = self._cursor_surface()
             if surf:
-                cr.set_source_surface(surf, px - xh, py - yh)
+                big = self.settings.get_boolean("magnify-cursor") if self.settings else False
+                cr.translate(px, py)
+                if not big:
+                    cr.scale(1 / z, 1 / z)  # undo the zoom: normal-size cursor
+                cr.set_source_surface(surf, -xh, -yh)
                 cr.paint()
 
 
