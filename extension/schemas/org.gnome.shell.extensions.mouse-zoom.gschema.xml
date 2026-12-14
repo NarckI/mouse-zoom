@@ -10,8 +10,12 @@
       <summary>Shortcut to zoom out</summary>
     </key>
     <key name="zoom-reset" type="as">
-      <default><![CDATA[['<Super>0', '<Super>KP_0']]]></default>
+      <default><![CDATA[['<Super>0', '<Super>KP_0', '<Super>space']]]></default>
       <summary>Shortcut to reset zoom to 1x</summary>
+    </key>
+    <key name="scroll-zoom" type="b">
+      <default>true</default>
+      <summary>Zoom with Super + mouse wheel</summary>
     </key>
     <key name="zoom-step" type="d">
       <range min="1.05" max="4.0"/>

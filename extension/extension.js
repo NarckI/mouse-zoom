@@ -6,6 +6,7 @@
 // point under the real cursor stays exactly under it. Because of that, clicks
 // always land on what you see, and moving the mouse pans the zoomed view.
 
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Clutter from 'gi://Clutter';
@@ -187,7 +188,7 @@ class ZoomIndicator extends PanelMenu.Button {
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this.menu.addAction('Zoom in   (Super + =)', () => zoomer.zoomIn());
         this.menu.addAction('Zoom out  (Super + -)', () => zoomer.zoomOut());
-        this.menu.addAction('Reset     (Super + 0)', () => zoomer.reset());
+        this.menu.addAction('Reset     (Super + 0 / Space)', () => zoomer.reset());
 
         this.update(zoomer.level);
     }
@@ -210,9 +211,84 @@ export default class MouseZoomExtension extends Extension {
         bind('zoom-out', () => this._zoomer.zoomOut());
         bind('zoom-reset', () => this._zoomer.reset());
 
+        this._startScrollGrab();
+        this._stageScrollId = global.stage.connect('captured-event', (_actor, event) => this._onStageEvent(event));
+
         this._syncIndicator();
         this._indicatorId = this._settings.connect('changed::show-indicator', () => this._syncIndicator());
         this._zoomer.onChanged = z => this._indicator?.update(z);
+    }
+
+    // Super+scroll. On X11, scroll over app windows never reaches the shell,
+    // so scroll-grab.py holds an X passive grab and reports wheel notches on stdout.
+    _startScrollGrab() {
+        if (Meta.is_wayland_compositor() || !this._settings.get_boolean('scroll-zoom'))
+            return;
+        try {
+            this._grabProc = Gio.Subprocess.new(
+                ['python3', `${this.path}/scroll-grab.py`],
+                Gio.SubprocessFlags.STDOUT_PIPE);
+        } catch (e) {
+            console.error(`mouse-zoom: cannot start scroll helper: ${e.message}`);
+            return;
+        }
+        this._grabCancel = new Gio.Cancellable();
+        this._grabStream = new Gio.DataInputStream({base_stream: this._grabProc.get_stdout_pipe()});
+        this._readScrollLine();
+    }
+
+    _readScrollLine() {
+        this._grabStream.read_line_async(GLib.PRIORITY_DEFAULT, this._grabCancel, (stream, res) => {
+            let line;
+            try {
+                [line] = stream.read_line_finish_utf8(res);
+            } catch (e) {
+                if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                    console.error(`mouse-zoom: scroll helper: ${e.message}`);
+                return;
+            }
+            if (line === null) {
+                console.warn('mouse-zoom: scroll helper exited');
+                return;
+            }
+            if (line === 'in')
+                this._zoomer?.zoomIn();
+            else if (line === 'out')
+                this._zoomer?.zoomOut();
+            this._readScrollLine();
+        });
+    }
+
+    _stopScrollGrab() {
+        this._grabCancel?.cancel();
+        this._grabProc?.force_exit();
+        this._grabCancel = this._grabProc = this._grabStream = null;
+    }
+
+    // Super+scroll over shell UI (top bar, overview) and on Wayland.
+    _onStageEvent(event) {
+        if (event.type() !== Clutter.EventType.SCROLL ||
+            !(event.get_state() & Clutter.ModifierType.MOD4_MASK) ||
+            !this._settings.get_boolean('scroll-zoom'))
+            return Clutter.EVENT_PROPAGATE;
+        const dir = event.get_scroll_direction();
+        if (dir === Clutter.ScrollDirection.UP)
+            this._zoomer.zoomIn();
+        else if (dir === Clutter.ScrollDirection.DOWN)
+            this._zoomer.zoomOut();
+        else if (dir === Clutter.ScrollDirection.SMOOTH) {
+            const [, dy] = event.get_scroll_delta();
+            this._smoothAcc = (this._smoothAcc ?? 0) + dy;
+            while (this._smoothAcc <= -1) {
+                this._zoomer.zoomIn();
+                this._smoothAcc += 1;
+            }
+            while (this._smoothAcc >= 1) {
+                this._zoomer.zoomOut();
+                this._smoothAcc -= 1;
+            }
+        }
+        return Clutter.EVENT_STOP;
     }
 
     _syncIndicator() {
@@ -230,6 +306,8 @@ export default class MouseZoomExtension extends Extension {
         Main.wm.removeKeybinding('zoom-in');
         Main.wm.removeKeybinding('zoom-out');
         Main.wm.removeKeybinding('zoom-reset');
+        global.stage.disconnect(this._stageScrollId);
+        this._stopScrollGrab();
         this._settings.disconnect(this._indicatorId);
         this._indicator?.destroy();
         this._indicator = null;

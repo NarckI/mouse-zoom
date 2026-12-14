@@ -1,7 +1,7 @@
 {
   "uuid": "mouse-zoom@local",
   "name": "Mouse Zoom",
-  "description": "Full-screen zoom in/out that follows the mouse pointer. Super+= zoom in, Super+- zoom out, Super+0 reset.",
+  "description": "Full-screen zoom in/out that follows the mouse pointer. Super+= zoom in, Super+- zoom out, Super+0 or Super+Space reset, Super+scroll to zoom.",
   "shell-version": ["48"],
   "settings-schema": "org.gnome.shell.extensions.mouse-zoom",
   "version": 1
