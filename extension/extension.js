@@ -22,6 +22,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 const TICK_MS = 16;          // ~60 fps pointer polling while zoomed
 const EASE = 0.25;           // fraction of remaining zoom distance per tick
 const SNAP = 0.002;          // treat zoom as settled below this difference
+const OVERLAY_GUARD_US = 15 * 1000 * 1000; // a Super+scroll suppresses the overview for one Super release within 15 s
 
 // D-Bus interface used by zoom-share.py (the window mirror) to follow the zoom level.
 const DBUS_PATH = '/local/MouseZoom';
@@ -321,6 +322,7 @@ export default class MouseZoomExtension extends Extension {
         bind('zoom-reset', () => this._zoomer.reset());
 
         this._startScrollGrab();
+        this._guardOverlayKey();
         this._stageScrollId = global.stage.connect('captured-event', (_actor, event) => this._onStageEvent(event));
 
         this._syncIndicator();
@@ -377,12 +379,47 @@ export default class MouseZoomExtension extends Extension {
                 console.warn('mouse-zoom: scroll helper exited');
                 return;
             }
+            if (line === 'in' || line === 'out')
+                this._superScrollTime = GLib.get_monotonic_time();
             if (line === 'in')
                 this._zoomer?.zoomIn();
             else if (line === 'out')
                 this._zoomer?.zoomOut();
             this._readScrollLine();
         });
+    }
+
+    // Releasing Super on its own opens the overview ("overlay-key"). Mutter
+    // cancels that when another key or button is used while Super is held,
+    // but the wheel events grabbed by scroll-grab.py never reach it, so a
+    // Super+scroll would end by opening the overview. Skip the overview toggle
+    // for the Super release that follows a Super+scroll.
+    _guardOverlayKey() {
+        this._superScrollTime = 0;
+        const overview = Main.overview;
+        const original = overview.toggle;
+        this._hadOwnToggle = Object.prototype.hasOwnProperty.call(overview, 'toggle');
+        this._origToggle = original;
+        overview.toggle = (...args) => {
+            if (this._superScrollTime &&
+                GLib.get_monotonic_time() - this._superScrollTime < OVERLAY_GUARD_US)
+                return undefined;
+            return original.apply(overview, args);
+        };
+        // Runs after the shell's own overlay-key handler: the guard covers
+        // exactly one Super release.
+        global.display.connectObject('overlay-key', () => {
+            this._superScrollTime = 0;
+        }, this);
+    }
+
+    _unguardOverlayKey() {
+        global.display.disconnectObject(this);
+        if (this._hadOwnToggle)
+            Main.overview.toggle = this._origToggle;
+        else
+            delete Main.overview.toggle;
+        this._origToggle = null;
     }
 
     _stopScrollGrab() {
@@ -397,6 +434,7 @@ export default class MouseZoomExtension extends Extension {
             !(event.get_state() & Clutter.ModifierType.MOD4_MASK) ||
             !this._settings.get_boolean('scroll-zoom'))
             return Clutter.EVENT_PROPAGATE;
+        this._superScrollTime = GLib.get_monotonic_time();
         const dir = event.get_scroll_direction();
         if (dir === Clutter.ScrollDirection.UP)
             this._zoomer.zoomIn();
@@ -437,6 +475,7 @@ export default class MouseZoomExtension extends Extension {
         Main.wm.removeKeybinding('zoom-reset');
         global.stage.disconnect(this._stageScrollId);
         this._stopScrollGrab();
+        this._unguardOverlayKey();
         this._settings.disconnect(this._indicatorId);
         this._indicator?.destroy();
         this._indicator = null;
