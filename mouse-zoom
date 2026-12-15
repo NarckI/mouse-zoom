@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -eu
+uuid=mouse-zoom@local
+case "${1:-status}" in
+  start|on) exec gnome-extensions enable "$uuid" ;;
+  stop|off) exec gnome-extensions disable "$uuid" ;;
+  status) exec gnome-extensions info "$uuid" ;;
+  restart) gnome-extensions disable "$uuid"; exec gnome-extensions enable "$uuid" ;;
+  help|-h|--help) echo "Usage: mouse-zoom [start|stop|restart|status] (install first with ./install.sh)" ;;
+  *) echo "Try mouse-zoom --help" >&2; exit 2 ;;
+esac
