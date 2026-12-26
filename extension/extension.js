@@ -10,6 +10,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Clutter from 'gi://Clutter';
+import Cogl from 'gi://Cogl';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
@@ -73,6 +74,16 @@ const MouseSpriteContent = GObject.registerClass({
     }
 });
 
+// Sharp pixels: the clone is first drawn at 1x into a texture, which is then
+// enlarged with nearest-neighbour filtering. (Clutter can't set a filter on a clone.)
+const PixelatedEffect = GObject.registerClass(
+class PixelatedEffect extends Clutter.OffscreenEffect {
+    vfunc_paint_target(node, paintContext) {
+        this.get_pipeline()?.set_layer_filters(0, Cogl.PipelineFilter.NEAREST, Cogl.PipelineFilter.NEAREST);
+        super.vfunc_paint_target(node, paintContext);
+    }
+});
+
 class Zoomer {
     constructor(settings) {
         this._settings = settings;
@@ -93,6 +104,16 @@ class Zoomer {
         this._monitorsId = Main.layoutManager.connect('monitors-changed', () => {
             this._monitor = null;
         });
+
+        // Settings changed while zoomed in apply to the view at once.
+        this._settings.connectObject(
+            'changed::pixelated', () => this._syncFilter(),
+            'changed::magnify-cursor', () => this._syncCursor(),
+            'changed::max-zoom', () => {
+                const max = this._settings.get_double('max-zoom');
+                if (this._target > max)
+                    this._setTarget(max);
+            }, this);
     }
 
     get level() {
@@ -139,11 +160,9 @@ class Zoomer {
             style: 'background-color: black;',
         });
         this._clone = new Clutter.Clone({source: Main.uiGroup, reactive: false});
-        if (this._settings.get_boolean('pixelated'))
-            this._clone.set_scaling_filters(Clutter.ScalingFilter.NEAREST, Clutter.ScalingFilter.NEAREST);
+        this._syncFilter();
         this._view.add_child(this._clone);
-        if (this._settings.get_boolean('magnify-cursor'))
-            this._createCursor();
+        this._syncCursor();
         global.stage.add_child(this._view);
         this._monitor = null;
 
@@ -153,6 +172,25 @@ class Zoomer {
             global.compositor.disable_unredirect();
             this._unredirectDisabled = true;
         }
+    }
+
+    _syncFilter() {
+        if (!this._clone)
+            return;
+        this._clone.remove_effect_by_name('pixelated');
+        if (this._settings.get_boolean('pixelated'))
+            this._clone.add_effect_with_name('pixelated', new PixelatedEffect());
+    }
+
+    _syncCursor() {
+        const want = this._settings.get_boolean('magnify-cursor');
+        if (!this._view || want === !!this._cursorHolder)
+            return;
+        if (want)
+            this._createCursor();
+        else
+            this._destroyCursor();
+        this._lastZoom = NaN; // place the new cursor on the next tick
     }
 
     // Magnified cursor: the real cursor is hidden and its sprite is drawn in the
@@ -189,6 +227,7 @@ class Zoomer {
             this._cursorHidden = false;
             this._cursorTracker.set_pointer_visible(true);
         }
+        this._cursorHolder?.destroy();
         this._cursorHolder = null;
         this._cursorSprite = null;
     }
@@ -274,14 +313,25 @@ class Zoomer {
             this._tickId = 0;
         }
         Main.layoutManager.disconnect(this._monitorsId);
+        this._settings.disconnectObject(this);
         this._destroyView();
         this.onChanged = null;
     }
 }
 
+// ['<Super>equal', '<Super>KP_Add'] -> 'Super + =' (keypad variants left out)
+const KEY_SYMBOLS = {equal: '=', minus: '-', plus: '+', space: 'Space'};
+function shortcutText(accels) {
+    return accels.filter(a => a && !a.includes('KP_')).map(accel => {
+        const mods = [...accel.matchAll(/<([^>]+)>/g)].map(m => m[1]);
+        const key = accel.replace(/<[^>]+>/g, '');
+        return [...mods, KEY_SYMBOLS[key] ?? key].join(' + ');
+    }).join(' / ');
+}
+
 const ZoomIndicator = GObject.registerClass(
 class ZoomIndicator extends PanelMenu.Button {
-    _init(zoomer) {
+    _init(zoomer, settings) {
         super._init(0.0, 'Mouse Zoom');
         this._zoomer = zoomer;
 
@@ -294,11 +344,21 @@ class ZoomIndicator extends PanelMenu.Button {
         this._status = new PopupMenu.PopupMenuItem('', {reactive: false});
         this.menu.addMenuItem(this._status);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-        this.menu.addAction('Zoom in   (Super + =)', () => zoomer.zoomIn());
-        this.menu.addAction('Zoom out  (Super + -)', () => zoomer.zoomOut());
-        this.menu.addAction('Reset     (Super + 0 / Space)', () => zoomer.reset());
+        const addZoomAction = (title, key, fn) => {
+            const item = this.menu.addAction(title, fn);
+            const sync = () => {
+                const keys = shortcutText(settings.get_strv(key));
+                item.label.text = keys ? `${title}  (${keys})` : title;
+            };
+            settings.connectObject(`changed::${key}`, sync, this);
+            sync();
+        };
+        addZoomAction('Zoom in', 'zoom-in', () => zoomer.zoomIn());
+        addZoomAction('Zoom out', 'zoom-out', () => zoomer.zoomOut());
+        addZoomAction('Reset', 'zoom-reset', () => zoomer.reset());
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this.menu.addAction('Share a window with zoom…', () => this.onShareWindow?.());
+        this.menu.addAction('Settings…', () => this.onOpenSettings?.());
 
         this.update(zoomer.level);
     }
@@ -322,6 +382,10 @@ export default class MouseZoomExtension extends Extension {
         bind('zoom-reset', () => this._zoomer.reset());
 
         this._startScrollGrab();
+        this._scrollZoomId = this._settings.connect('changed::scroll-zoom', () => {
+            this._stopScrollGrab();
+            this._startScrollGrab();
+        });
         this._guardOverlayKey();
         this._stageScrollId = global.stage.connect('captured-event', (_actor, event) => this._onStageEvent(event));
 
@@ -458,8 +522,9 @@ export default class MouseZoomExtension extends Extension {
     _syncIndicator() {
         const want = this._settings.get_boolean('show-indicator');
         if (want && !this._indicator) {
-            this._indicator = new ZoomIndicator(this._zoomer);
+            this._indicator = new ZoomIndicator(this._zoomer, this._settings);
             this._indicator.onShareWindow = () => this._launchShare();
+            this._indicator.onOpenSettings = () => this.openPreferences();
             Main.panel.addToStatusArea(this.uuid, this._indicator);
         } else if (!want && this._indicator) {
             this._indicator.destroy();
@@ -476,6 +541,7 @@ export default class MouseZoomExtension extends Extension {
         global.stage.disconnect(this._stageScrollId);
         this._stopScrollGrab();
         this._unguardOverlayKey();
+        this._settings.disconnect(this._scrollZoomId);
         this._settings.disconnect(this._indicatorId);
         this._indicator?.destroy();
         this._indicator = null;

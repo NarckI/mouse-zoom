@@ -32,8 +32,8 @@ Zoom share mirrors the sample window at 2× using a simulated zoom level.
 ## Cursor size
 
 The cursor stays its normal size while zoomed (also in Zoom share). To have it drawn enlarged
-by the zoom level instead (handy when sharing your whole screen), run
-`gsettings $S set magnify-cursor true` (see Settings below).
+by the zoom level instead (handy when sharing your whole screen), turn on
+*Enlarge the cursor* in the settings.
 
 ## Sharing a single window (Meet, Zoom, OBS)
 
@@ -67,19 +67,40 @@ On X11 then press `Alt+F2`, type `r`, press Enter (restarts GNOME Shell, keeps y
 
 ## Settings
 
-All settings live under `org.gnome.shell.extensions.mouse-zoom`. Change them with `gsettings`:
+Open them from the top-bar magnifier icon → *Settings…*, from the Extensions app, or with
+`gnome-extensions prefs mouse-zoom@local`.
+
+![Settings window with the zoom step, maximum zoom, appearance switches and keyboard shortcuts](screenshots/settings.png)
+
+You can change the zoom step and maximum, the mouse wheel zoom, sharp pixels, the cursor size, the top-bar icon
+and the keyboard shortcuts (several per action), or reset everything to the defaults. Changes apply at once.
+
+After updating from a version without this window, restart GNOME Shell once (see Install).
+
+### From the command line
+
+The same settings live under `org.gnome.shell.extensions.mouse-zoom`:
 
 ```bash
 S="--schemadir $HOME/Applications/mouse-zoom/extension/schemas org.gnome.shell.extensions.mouse-zoom"
 gsettings $S set zoom-step 1.5          # bigger steps (default 1.25)
 gsettings $S set max-zoom 16            # default 10
-gsettings $S set pixelated true         # sharp pixels instead of smooth (applies on next zoom-in from 1x)
+gsettings $S set pixelated true         # sharp pixels instead of smooth
+gsettings $S set magnify-cursor true    # enlarge the cursor with the zoom
 gsettings $S set show-indicator false   # hide top-bar icon
 gsettings $S set scroll-zoom false      # turn off Super+scroll
 gsettings $S set zoom-in "['<Super>equal']"
+gsettings $S reset zoom-in              # back to the default
 ```
 
-Keybinding changes take effect after a shell restart.
+## Tests
+
+```bash
+tests/run.sh
+```
+
+Tests the settings window, and the extension itself in a separate GNOME Shell, on a virtual display (needs `Xvfb`)
+with scratch settings. Your desktop and settings aren't touched.
 
 ## Logs
 
